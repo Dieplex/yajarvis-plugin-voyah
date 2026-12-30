@@ -15,6 +15,12 @@ local STORE_VIN = "selected_vin"
 local STORE_VEHICLES = "vehicles_cache"
 local STORE_CHALLENGE = "pending_challenge_id"
 local STORE_CHALLENGE_EMAIL = "pending_challenge_email"
+local STORE_ARRIVAL_REMINDERS = "arrival_reminders"
+
+local DEFAULT_ARRIVAL_MINUTES = 5
+local ARRIVAL_REMINDER_TTL_MS = 4 * 3600 * 1000
+local ARRIVAL_MAX_REMINDERS = 5
+local ARRIVAL_ROUTE_REFRESH_MS = 180000
 
 local VALID_RUNTIMES = { 10, 15, 20, 30, 45, 60 }
 
@@ -61,6 +67,8 @@ local SENTRY_LABELS = {
 local state = {
   vehicles = nil,
   vehicles_at = 0,
+  arrival_poll_gen = 0,
+  arrival_backoff_ms = 0,
   ymaps = {
     csrf = nil,
     session_id = nil,
@@ -1390,6 +1398,471 @@ local function handle_nearby_action(args)
 end
 
 -- ============================================================================
+-- Одноразовые голосовые напоминания о приезде автомобиля
+-- ============================================================================
+
+local function default_arrival_minutes()
+  local n = to_num(jarvis.settings and jarvis.settings.default_arrival_minutes)
+  if n and n >= 1 and n <= 60 then
+    return math.floor(n + 0.5)
+  end
+  return DEFAULT_ARRIVAL_MINUTES
+end
+
+local function parse_place_kind(raw_place)
+  local p = trim(raw_place)
+  if p == "" then
+    return "home", "дом"
+  end
+  local pn = norm(p)
+  if pn == "дом" or pn == "домой" or pn == "дома" or pn == "до дома" or pn == "к дому" or pn == "от дома" then
+    return "home", "дом"
+  end
+  if pn == "работа" or pn == "работу" or pn == "на работу" or pn == "до работы" or pn == "к работе" or pn == "с работы" or pn == "от работы" then
+    return "work", "работа"
+  end
+  return "custom", p
+end
+
+local function place_labels(kind, target_address)
+  if kind == "home" then
+    return { to = "до дома", toward = "к дому", at = "у дома" }
+  elseif kind == "work" then
+    return { to = "до работы", toward = "к работе", at = "у работы" }
+  end
+  local quoted = "«" .. tostring(target_address or "") .. "»"
+  return { to = "до " .. quoted, toward = "к " .. quoted, at = "у " .. quoted }
+end
+
+local function load_arrival_reminders()
+  local raw = jarvis.store.get(STORE_ARRIVAL_REMINDERS)
+  if type(raw) ~= "table" then return {} end
+  local now = jarvis.now()
+  local out = {}
+  local changed = false
+  for _, r in ipairs(raw) do
+    if type(r) == "table" and type(r.vin) == "string" and r.vin ~= ""
+      and to_num(r.target_lat) and to_num(r.target_lon)
+      and to_num(r.minutes_before)
+    then
+      local exp = to_num(r.expires_at) or 0
+      if exp == 0 or now < exp then
+        out[#out + 1] = r
+      else
+        changed = true
+      end
+    else
+      changed = true
+    end
+  end
+  if changed then
+    jarvis.store.set(STORE_ARRIVAL_REMINDERS, #out > 0 and out or nil)
+  end
+  return out
+end
+
+local function save_arrival_reminders(list)
+  if type(list) ~= "table" or #list == 0 then
+    jarvis.store.set(STORE_ARRIVAL_REMINDERS, nil)
+  else
+    jarvis.store.set(STORE_ARRIVAL_REMINDERS, list)
+  end
+end
+
+local function stop_arrival_poll()
+  state.arrival_poll_gen = state.arrival_poll_gen + 1
+  state.arrival_backoff_ms = 0
+end
+
+local function compute_arrival_poll_delay_ms(reminders, any_offline)
+  local best = 120000
+  for _, r in ipairs(reminders) do
+    local eta_s = to_num(r.last_eta_s)
+    local lead_s = (to_num(r.minutes_before) or DEFAULT_ARRIVAL_MINUTES) * 60
+    if eta_s then
+      local margin_s = eta_s - lead_s
+      local d
+      if margin_s <= 120 then
+        d = 30000
+      elseif margin_s <= 420 then
+        d = 45000
+      elseif margin_s <= 900 then
+        d = 60000
+      elseif margin_s <= 1800 then
+        d = 90000
+      else
+        d = 120000
+      end
+      if d < best then best = d end
+    else
+      if 60000 < best then best = 60000 end
+    end
+  end
+  if any_offline and best < 120000 then
+    best = 120000
+  end
+  return best
+end
+
+local function announce_arrival_reminder(r, effective_s)
+  if not jarvis.say then return end
+  local labels = place_labels(r.place_kind, r.target_address)
+  local veh_name = tostring(r.vehicle_name or "Автомобиль")
+  local text
+  if effective_s and effective_s > 60 then
+    local eta = format_eta_hhmm(effective_s)
+    text = veh_name .. " подъезжает " .. labels.toward .. ": до прибытия примерно " .. format_minutes_ru(effective_s)
+    if eta then
+      text = text .. ", около " .. eta
+    end
+    text = text .. "."
+  else
+    text = veh_name .. " уже " .. labels.at .. "."
+  end
+  local msg = trim(r.message)
+  if msg ~= "" then
+    text = text .. " Напоминание: " .. msg .. "."
+  end
+  jarvis.say(text)
+end
+
+local start_arrival_poll
+
+local function poll_arrival_reminders_once(gen)
+  if gen ~= state.arrival_poll_gen then return end
+  if not jarvis.timers or not jarvis.say then return end
+
+  local reminders = load_arrival_reminders()
+  if #reminders == 0 then
+    stop_arrival_poll()
+    return
+  end
+
+  if not (store_get_str(STORE_ACCESS) or store_get_str(STORE_REFRESH)) then
+    jarvis.timers.after(120000, function() poll_arrival_reminders_once(gen) end)
+    return
+  end
+
+  -- Группируем напоминания по VIN, чтобы делать один запрос телеметрии на машину
+  local tlm_by_vin = {}
+  local err_status_by_vin = {}
+  local any_rate_limit_or_net_err = false
+  local any_offline = false
+
+  for _, r in ipairs(reminders) do
+    if tlm_by_vin[r.vin] == nil and err_status_by_vin[r.vin] == nil then
+      local tlm, status, terr = api_request("GET", "/vehicles/" .. jarvis.urlencode(r.vin) .. "/telemetry", nil, 12000)
+      if terr then
+        err_status_by_vin[r.vin] = status or 0
+        if status == 429 or status == 0 or (status and status >= 500) then
+          any_rate_limit_or_net_err = true
+        end
+      elseif type(tlm) == "table" then
+        tlm_by_vin[r.vin] = tlm
+        if tlm.online == false then
+          any_offline = true
+        end
+      end
+    end
+  end
+
+  local now = jarvis.now()
+  local remaining = {}
+  local to_announce = {}
+  local changed = false
+
+  for _, r in ipairs(reminders) do
+    local tlm = tlm_by_vin[r.vin]
+    local triggered = false
+    local trigger_eta_s = nil
+
+    if type(tlm) == "table" and type(tlm.gps) == "table" then
+      local car_lat = to_num(tlm.gps.lat)
+      local car_lon = to_num(tlm.gps.lon)
+      if car_lat and car_lon and not (car_lat == 0 and car_lon == 0) then
+        local target_lat = to_num(r.target_lat)
+        local target_lon = to_num(r.target_lon)
+        local straight_m = haversine_m(car_lat, car_lon, target_lat, target_lon)
+        local lead_s = (to_num(r.minutes_before) or DEFAULT_ARRIVAL_MINUTES) * 60
+
+        local moved_m = 999999
+        if to_num(r.last_car_lat) and to_num(r.last_car_lon) then
+          moved_m = haversine_m(car_lat, car_lon, to_num(r.last_car_lat), to_num(r.last_car_lon))
+        end
+
+        local last_route_at = to_num(r.last_route_at) or 0
+        local last_eta_s = to_num(r.last_eta_s)
+        local need_route = true
+        if moved_m < 50 and last_eta_s and last_eta_s > (lead_s + 180) and (now - last_route_at) < ARRIVAL_ROUTE_REFRESH_MS then
+          need_route = false
+        end
+
+        local effective_s = last_eta_s
+        if straight_m <= 200 then
+          effective_s = 30
+          r.last_eta_s = effective_s
+          r.last_dist_m = straight_m
+          r.last_car_lat = car_lat
+          r.last_car_lon = car_lon
+          r.last_route_at = now
+          changed = true
+        elseif need_route then
+          local route, rerr = ymaps_build_route(car_lon, car_lat, target_lon, target_lat, "driving")
+          if not rerr and route then
+            effective_s = route.in_traffic_s or route.duration_s
+            r.last_eta_s = effective_s
+            r.last_dist_m = route.distance_m
+            r.last_car_lat = car_lat
+            r.last_car_lon = car_lon
+            r.last_route_at = now
+            changed = true
+          end
+        end
+
+        if effective_s and effective_s <= lead_s then
+          triggered = true
+          trigger_eta_s = effective_s
+        end
+      end
+    end
+
+    if triggered then
+      to_announce[#to_announce + 1] = { reminder = r, eta_s = trigger_eta_s }
+      changed = true
+    else
+      remaining[#remaining + 1] = r
+    end
+  end
+
+  if changed then
+    save_arrival_reminders(remaining)
+  end
+
+  for _, item in ipairs(to_announce) do
+    announce_arrival_reminder(item.reminder, item.eta_s)
+  end
+
+  if gen ~= state.arrival_poll_gen then return end
+
+  if #remaining == 0 then
+    stop_arrival_poll()
+    return
+  end
+
+  local delay_ms
+  if any_rate_limit_or_net_err then
+    local prev = state.arrival_backoff_ms
+    if prev < 60000 then prev = 60000 else prev = math.min(300000, prev * 2) end
+    state.arrival_backoff_ms = prev
+    delay_ms = prev
+  else
+    state.arrival_backoff_ms = 0
+    delay_ms = compute_arrival_poll_delay_ms(remaining, any_offline)
+  end
+
+  jarvis.timers.after(delay_ms, function()
+    poll_arrival_reminders_once(gen)
+  end)
+end
+
+start_arrival_poll = function(initial_delay_ms)
+  if not jarvis.timers or not jarvis.say then return end
+  state.arrival_poll_gen = state.arrival_poll_gen + 1
+  state.arrival_backoff_ms = 0
+  local gen = state.arrival_poll_gen
+  local delay = initial_delay_ms or 30000
+  jarvis.timers.after(delay, function()
+    poll_arrival_reminders_once(gen)
+  end)
+end
+
+local function init_arrival_reminders()
+  local reminders = load_arrival_reminders()
+  if #reminders > 0 then
+    start_arrival_poll(15000)
+  end
+end
+
+local function handle_arrival_reminder_action(args)
+  args = type(args) == "table" and args or {}
+  local op = norm(trim(args.op))
+  if op == "" then op = "set" end
+
+  if op == "status" or op == "list" then
+    local reminders = load_arrival_reminders()
+    if #reminders == 0 then
+      return "Активных напоминаний о приезде автомобиля нет."
+    end
+    local lines = {}
+    for _, r in ipairs(reminders) do
+      local labels = place_labels(r.place_kind, r.target_address)
+      local line = tostring(r.vehicle_name or "Автомобиль")
+        .. " — за " .. format_minutes_ru((to_num(r.minutes_before) or DEFAULT_ARRIVAL_MINUTES) * 60)
+        .. " " .. labels.to
+      if to_num(r.last_eta_s) then
+        line = line .. " (сейчас ехать примерно " .. format_minutes_ru(to_num(r.last_eta_s)) .. ")"
+      end
+      if trim(r.message) ~= "" then
+        line = line .. ", напоминание: " .. trim(r.message)
+      end
+      lines[#lines + 1] = line
+    end
+    return "Активные напоминания о приезде: " .. table.concat(lines, "; ") .. "."
+  end
+
+  if op == "cancel" or op == "clear" or op == "delete" then
+    local reminders = load_arrival_reminders()
+    if #reminders == 0 then
+      return "Активных напоминаний о приезде автомобиля нет."
+    end
+    local raw_place = trim(args.place)
+    if raw_place == "" then
+      save_arrival_reminders({})
+      stop_arrival_poll()
+      return "Все напоминания о приезде автомобиля отменены."
+    end
+    local kind, _ = parse_place_kind(raw_place)
+    local pnorm = norm(raw_place)
+    local kept = {}
+    local removed = 0
+    for _, r in ipairs(reminders) do
+      local match = false
+      if kind ~= "custom" and r.place_kind == kind then
+        match = true
+      elseif norm(r.target_address or ""):find(pnorm, 1, true) then
+        match = true
+      end
+      if match then
+        removed = removed + 1
+      else
+        kept[#kept + 1] = r
+      end
+    end
+    if removed == 0 then
+      return "Напоминаний о приезде для адреса «" .. raw_place .. "» не найдено."
+    end
+    save_arrival_reminders(kept)
+    if #kept == 0 then
+      stop_arrival_poll()
+    end
+    if kind == "home" then
+      return "Напоминание о приезде автомобиля домой отменено."
+    elseif kind == "work" then
+      return "Напоминание о приезде автомобиля на работу отменено."
+    end
+    return "Напоминание о приезде автомобиля отменено."
+  end
+
+  if op ~= "set" then
+    return "Укажите действие для напоминания: set, status или cancel."
+  end
+
+  if not jarvis.timers or not jarvis.say then
+    return "Фоновые напоминания недоступны в этой версии YaJarvis."
+  end
+
+  local raw_place = trim(args.place or args.destination or args.to)
+  local place_kind, place_input = parse_place_kind(raw_place)
+  local place_query, perr = resolve_favorite_address(place_input)
+  if perr then return perr end
+
+  local mins = to_num(args.minutes_before)
+  if not mins then
+    mins = default_arrival_minutes()
+  end
+  mins = math.floor(clamp(mins, 1, 60) + 0.5)
+  local lead_s = mins * 60
+  local custom_msg = trim(args.message)
+
+  local veh, _, car_lat, car_lon, gerr = get_vehicle_gps_and_telemetry(args.vehicle)
+  if gerr then return gerr end
+
+  local found, serr = ymaps_search_items(place_query, car_lon, car_lat, nil, 10)
+  if serr then return serr end
+  if not found or #found == 0 then
+    return "Яндекс Карты не нашли адрес «" .. place_query .. "»."
+  end
+  local target = found[1]
+  local labels = place_labels(place_kind, target.address)
+
+  local straight_m = haversine_m(car_lat, car_lon, target.lat, target.lon)
+  if straight_m <= 200 then
+    return veh.name .. " уже находится " .. labels.at .. "."
+  end
+
+  local route, rerr = ymaps_build_route(car_lon, car_lat, target.lon, target.lat, "driving")
+  if rerr then return rerr end
+
+  local effective_s = route.in_traffic_s or route.duration_s
+  local eta = format_eta_hhmm(effective_s)
+
+  if effective_s <= 60 or route.distance_m <= 200 then
+    return veh.name .. " уже находится " .. labels.at .. "."
+  end
+
+  if effective_s <= lead_s then
+    local text = veh.name .. " уже подъезжает " .. labels.toward
+      .. ": до прибытия примерно " .. format_minutes_ru(effective_s)
+    if eta then
+      text = text .. " (около " .. eta .. ")"
+    end
+    text = text .. ", это уже меньше указанных " .. format_minutes_ru(lead_s) .. "."
+    return text
+  end
+
+  local now = jarvis.now()
+  local reminders = load_arrival_reminders()
+  local filtered = {}
+  for _, r in ipairs(reminders) do
+    local same = (r.vin == veh.vin) and (
+      (place_kind ~= "custom" and r.place_kind == place_kind)
+      or norm(r.target_address or "") == norm(target.address)
+    )
+    if not same then
+      filtered[#filtered + 1] = r
+    end
+  end
+  while #filtered >= ARRIVAL_MAX_REMINDERS do
+    table.remove(filtered, 1)
+  end
+
+  local new_rem = {
+    id = uuid_v4(),
+    vin = veh.vin,
+    vehicle_name = veh.name,
+    place_kind = place_kind,
+    target_address = target.address,
+    target_lat = target.lat,
+    target_lon = target.lon,
+    minutes_before = mins,
+    message = custom_msg ~= "" and custom_msg or nil,
+    created_at = now,
+    expires_at = now + ARRIVAL_REMINDER_TTL_MS,
+    last_eta_s = effective_s,
+    last_dist_m = route.distance_m,
+    last_car_lat = car_lat,
+    last_car_lon = car_lon,
+    last_route_at = now,
+  }
+  filtered[#filtered + 1] = new_rem
+  save_arrival_reminders(filtered)
+
+  local initial_delay = compute_arrival_poll_delay_ms(filtered, false)
+  start_arrival_poll(initial_delay)
+
+  local reply = "Хорошо, сообщу, когда " .. veh.name .. " будет примерно за "
+    .. format_minutes_ru(lead_s) .. " " .. labels.to .. "."
+  if custom_msg ~= "" then
+    reply = reply .. " Напоминание: " .. custom_msg .. "."
+  end
+  reply = reply .. " Сейчас ехать примерно " .. format_minutes_ru(effective_s)
+  if eta then
+    reply = reply .. ", прибытие около " .. eta
+  end
+  return reply .. "."
+end
+
+-- ============================================================================
 -- Отправка команд и отслеживание результата
 -- ============================================================================
 
@@ -1742,6 +2215,8 @@ local function handle_panel_action(req)
         })
       end
     end
+    stop_arrival_poll()
+    save_arrival_reminders({})
     clear_session()
     update_panel_status()
     return { message = "Вы вышли из аккаунта TweaksRemote." }
@@ -1782,7 +2257,49 @@ local FAST_COMMANDS = {
   ["сколько ехать от машины до работы"] = function() return handle_route_action({ place = "работа", direction = "from_car", mode = "driving" }) end,
   ["ближайшая зарядка к машине"] = function() return handle_nearby_action({ query = "зарядная станция для электромобилей", limit = 3 }) end,
   ["ближайшая заправка к машине"] = function() return handle_nearby_action({ query = "АЗС", limit = 3 }) end,
+  ["сообщи о приезде машины"] = function() return handle_arrival_reminder_action({ op = "set", place = "дом" }) end,
+  ["сообщи о приезде машины домой"] = function() return handle_arrival_reminder_action({ op = "set", place = "дом" }) end,
+  ["сообщи когда машина приедет домой"] = function() return handle_arrival_reminder_action({ op = "set", place = "дом" }) end,
+  ["сообщи когда машина подъедет к дому"] = function() return handle_arrival_reminder_action({ op = "set", place = "дом" }) end,
+  ["сообщи о приезде машины на работу"] = function() return handle_arrival_reminder_action({ op = "set", place = "работа" }) end,
+  ["сообщи когда машина приедет на работу"] = function() return handle_arrival_reminder_action({ op = "set", place = "работа" }) end,
+  ["сообщи когда машина подъедет к работе"] = function() return handle_arrival_reminder_action({ op = "set", place = "работа" }) end,
+  ["отмени напоминание о приезде машины"] = function() return handle_arrival_reminder_action({ op = "cancel" }) end,
+  ["статус напоминания о приезде машины"] = function() return handle_arrival_reminder_action({ op = "status" }) end,
 }
+
+local function match_minutes_suffix(tail)
+  return tail == "минут" or tail == "минуты" or tail == "минуту"
+end
+
+local function match_arrival_fast_command(text)
+  if type(text) ~= "string" then return nil end
+  local num, tail
+  num, tail = text:match("^сообщи о приезде машины за (%d+) (%S+)$")
+  if not num then
+    num, tail = text:match("^сообщи о приезде автомобиля за (%d+) (%S+)$")
+  end
+  if num and match_minutes_suffix(tail) then
+    return handle_arrival_reminder_action({ op = "set", place = "дом", minutes_before = tonumber(num) })
+  end
+
+  num, tail = text:match("^сообщи о приезде машины домой за (%d+) (%S+)$")
+  if not num then
+    num, tail = text:match("^сообщи о приезде машины к дому за (%d+) (%S+)$")
+  end
+  if num and match_minutes_suffix(tail) then
+    return handle_arrival_reminder_action({ op = "set", place = "дом", minutes_before = tonumber(num) })
+  end
+
+  num, tail = text:match("^сообщи о приезде машины на работу за (%d+) (%S+)$")
+  if not num then
+    num, tail = text:match("^сообщи о приезде машины к работе за (%d+) (%S+)$")
+  end
+  if num and match_minutes_suffix(tail) then
+    return handle_arrival_reminder_action({ op = "set", place = "работа", minutes_before = tonumber(num) })
+  end
+  return nil
+end
 
 -- ============================================================================
 -- Экспорт плагина
@@ -1791,6 +2308,7 @@ local FAST_COMMANDS = {
 return {
   init = function()
     update_panel_status()
+    init_arrival_reminders()
   end,
 
   configure = function()
@@ -1800,6 +2318,8 @@ return {
   end,
 
   on_uninstall = function()
+    stop_arrival_poll()
+    save_arrival_reminders({})
     local rt = store_get_str(STORE_REFRESH)
     if rt then
       local ok_enc, body = pcall(jarvis.json.encode, { refresh_token = rt })
@@ -1820,7 +2340,7 @@ return {
     if fn then
       return fn()
     end
-    return nil
+    return match_arrival_fast_command(text)
   end,
 
   tools = {
@@ -2022,6 +2542,39 @@ return {
       },
       handler = function(args)
         return handle_nearby_action(args)
+      end,
+    },
+    {
+      name = "voyah_arrival_reminder",
+      description = "Поставить, проверить или отменить одноразовое голосовое напоминание о приезде автомобиля Voyah к дому, работе или указанному адресу за заданное число минут до прибытия (по умолчанию за 5 минут, место по умолчанию — дом). Например: «сообщи о приезде машины за 10 минут», «напомни поставить чайник, когда машина подъедет домой», «сообщи за 15 минут до приезда на работу».",
+      parameters = {
+        type = "object",
+        properties = {
+          op = {
+            type = "string",
+            enum = { "set", "status", "cancel" },
+            description = "Действие: set — поставить напоминание (по умолчанию), status — проверить активные напоминания, cancel — отменить напоминание.",
+          },
+          place = {
+            type = "string",
+            description = "Адрес назначения: «дом» (по умолчанию для op=set), «работа» или любой адрес. Для op=cancel оставьте пустым, чтобы отменить все напоминания.",
+          },
+          minutes_before = {
+            type = "integer",
+            description = "За сколько минут до прибытия сообщить (от 1 до 60, по умолчанию 5).",
+          },
+          message = {
+            type = "string",
+            description = "Необязательный текст напоминания, который колонка озвучит при подъезде машины (например, «поставить чайник»).",
+          },
+          vehicle = {
+            type = "string",
+            description = "Необязательное имя или VIN автомобиля.",
+          },
+        },
+      },
+      handler = function(args)
+        return handle_arrival_reminder_action(args)
       end,
     },
   },
