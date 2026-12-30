@@ -11,6 +11,15 @@ $pythonExe = (Get-Command python -ErrorAction Stop).Source
 $distRoot = Join-Path $root 'dist'
 $zipPath = Join-Path $distRoot 'jarvis-plugin.zip'
 
+$luacCmd = Get-Command luac54, luac5.4, luac -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($luacCmd) {
+    & $luacCmd.Source -p (Join-Path $root 'main.lua')
+    if ($LASTEXITCODE -ne 0) { throw "Проверка синтаксиса Lua завершилась с ошибкой." }
+    Write-Host "Lua syntax OK ($($luacCmd.Name))"
+} else {
+    Write-Warning "luac не найден в PATH — синтаксическая проверка Lua пропущена."
+}
+
 New-Item -ItemType Directory -Force -Path $distRoot | Out-Null
 if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
 

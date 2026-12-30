@@ -1,6 +1,7 @@
 name: Release plugin
 on:
   push:
+    branches: ['main']
     tags: ['v*']
   workflow_dispatch:
 
@@ -14,12 +15,18 @@ jobs:
       - name: Checkout repository (SHA-256 compatible)
         run: |
           git clone --depth=1 --branch "${GITHUB_REF_NAME}" "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" .
-      - name: Validate manifest and pack jarvis-plugin.zip
+      - name: Install Lua 5.4
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lua5.4
+      - name: Validate manifest, check Lua syntax and pack jarvis-plugin.zip
         run: |
           jq -e '.kind == "lua" and .api == 1 and (.id | test("^[a-z0-9][a-z0-9-]{1,31}$"))' plugin.json >/dev/null
           MAIN="$(jq -r .main plugin.json)"
           ICON="$(jq -r '.icon // ""' plugin.json)"
           test -f "$MAIN"
+          luac5.4 -p "$MAIN"
+          echo "Lua 5.4 syntax check OK: $MAIN"
           rm -f jarvis-plugin.zip SHA256SUMS
           if [[ "$ICON" == *.svg ]]; then
             test -f "$ICON"
